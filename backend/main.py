@@ -1,12 +1,20 @@
-from fastapi import FastAPI, Depends
+from fastapi import FastAPI, Depends, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError, DBAPIError
+from typing import Optional
+import hashlib
+
 from database import get_db
+from schemas import ListingCreate, OfferCreate, UserCreate
 
-app = FastAPI(title="PokeTrade API")
+app = FastAPI(
+    title="PokeTrade API",
+    description="Backend aplikacji do wymiany, sprzedaży i zakupu kart kolekcjonerskich Pokémon TCG.",
+    version="1.0.0"
+)
 
-# Pozwala stronie w React komunikować się z tym backendem
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -15,12 +23,178 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-@app.get("/")
-def root():
-    return {"status": "ok", "message": "PokeTrade API działa!"}
 
-@app.get("/cards")
+@app.get("/", tags=["Status"])
+def root():
+    return {"status": "ok", "message": "PokeTrade API działa poprawnie!"}
+
+
+# =====================================================================
+# TRANSAKCJA 1: Dodanie nowego ogłoszenia (listings + karty powiązane)
+# =====================================================================
+@app.post("/listings", status_code=201, tags=["Transakcje z dokumentacji"])
+def create_listing(payload: ListingCreate, db: Session = Depends(get_db)):
+    """
+    **Transakcja 1:** Atomowo dodaje nowe ogłoszenie do tabeli `listings`
+    oraz powiązane karty do `listing_offered_cards` i/lub `listing_wanted_cards`.
+    """
+    try:
+        # Walidacja 1: Czy użytkownik istnieje i jest aktywny
+        user = db.execute(
+            text("SELECT id_user FROM users WHERE id_user = :id AND is_active = TRUE"),
+            {"id": payload.id_user}
+        ).first()
+        if not user:
+            raise HTTPException(status_code=404, detail=f"Użytkownik o ID {payload.id_user} nie istnieje lub jest nieaktywny.")
+
+        # Walidacja 2: Czy wszystkie wskazane karty i stany istnieją w bazie
+        for item in payload.offered_cards:
+            card_exists = db.execute(
+                text("SELECT id_card FROM cards WHERE id_card = :id AND is_active = TRUE"),
+                {"id": item.id_card}
+            ).first()
+            if not card_exists:
+                raise HTTPException(status_code=404, detail=f"Karta o ID {item.id_card} nie istnieje w katalogu.")
+
+            cond_exists = db.execute(
+                text("SELECT id_condition FROM conditions WHERE id_condition = :id AND is_active = TRUE"),
+                {"id": item.id_condition}
+            ).first()
+            if not cond_exists:
+                raise HTTPException(status_code=404, detail=f"Stan karty o ID {item.id_condition} nie istnieje.")
+
+        for card_id in payload.wanted_card_ids:
+            card_exists = db.execute(
+                text("SELECT id_card FROM cards WHERE id_card = :id AND is_active = TRUE"),
+                {"id": card_id}
+            ).first()
+            if not card_exists:
+                raise HTTPException(status_code=404, detail=f"Poszukiwana karta o ID {card_id} nie istnieje w katalogu.")
+
+        # Wykonanie właściwej transakcji INSERT ... RETURNING id_listing
+        new_listing_row = db.execute(
+            text("""
+                INSERT INTO listings (id_user, type, price, description, status, is_active, created_at, updated_at)
+                VALUES (:id_user, :type, :price, :description, 'ACTIVE', TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                RETURNING id_listing
+            """),
+            {
+                "id_user": payload.id_user,
+                "type": payload.type,
+                "price": payload.price,
+                "description": payload.description
+            }
+        ).first()
+
+        new_id = new_listing_row.id_listing
+
+        for item in payload.offered_cards:
+            db.execute(
+                text("""
+                    INSERT INTO listing_offered_cards (id_listing, id_card, id_condition, quantity, created_at)
+                    VALUES (:id_listing, :id_card, :id_condition, :quantity, CURRENT_TIMESTAMP)
+                """),
+                {
+                    "id_listing": new_id,
+                    "id_card": item.id_card,
+                    "id_condition": item.id_condition,
+                    "quantity": item.quantity
+                }
+            )
+
+        for card_id in payload.wanted_card_ids:
+            db.execute(
+                text("""
+                    INSERT INTO listing_wanted_cards (id_listing, id_card, created_at)
+                    VALUES (:id_listing, :id_card, CURRENT_TIMESTAMP)
+                """),
+                {"id_listing": new_id, "id_card": card_id}
+            )
+
+        db.commit()
+        return {"message": "Ogłoszenie zostało dodane.", "id_listing": new_id}
+
+    except HTTPException:
+        db.rollback()
+        raise
+    except IntegrityError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Naruszenie więzów spójności bazy danych: {str(e.orig)}")
+
+
+# =====================================================================
+# TRANSAKCJA 2: Agregacja rynku kart (JOIN, GROUP BY, HAVING)
+# =====================================================================
+@app.get("/market/stats", tags=["Transakcje z dokumentacji"])
+def get_market_stats(
+    set_name: str = Query(default="Scarlet & Violet—151", description="Nazwa zestawu kart (np. 'Scarlet & Violet—151')"),
+    min_listings: int = Query(default=2, ge=1, description="Minimalna liczba aktywnych ogłoszeń (klauzula HAVING)"),
+    db: Session = Depends(get_db)
+):
+    """
+    **Transakcja 2:** Generuje podsumowanie cenowe (MIN, MAX, AVG) dla aktywnych ogłoszeń WTS
+    z wybranego zestawu, wykorzystując `JOIN`, `GROUP BY` oraz `HAVING COUNT(l.id_listing) >= min_listings`.
+    """
+    query = text("""
+        SELECT 
+            c.card_name,
+            cs.set_name,
+            cond.code AS condition_code,
+            COUNT(l.id_listing) AS total_active_listings,
+            MIN(l.price) AS min_price,
+            MAX(l.price) AS max_price,
+            ROUND(AVG(l.price), 2) AS avg_price
+        FROM listings l
+        JOIN listing_offered_cards loc ON l.id_listing = loc.id_listing
+        JOIN cards c ON loc.id_card = c.id_card
+        JOIN card_sets cs ON c.id_set = cs.id_set
+        JOIN conditions cond ON loc.id_condition = cond.id_condition
+        WHERE l.status = 'ACTIVE' 
+          AND l.is_active = TRUE 
+          AND l.type = 'WTS'
+          AND cs.set_name = :set_name
+        GROUP BY 
+            c.card_name, 
+            cs.set_name, 
+            cond.code
+        HAVING COUNT(l.id_listing) >= :min_listings
+        ORDER BY avg_price DESC
+    """)
+    result = db.execute(query, {"set_name": set_name, "min_listings": min_listings}).mappings().all()
+    return list(result)
+
+
+# =====================================================================
+# TRANSAKCJA 3: Procedura akceptacji oferty
+# =====================================================================
+@app.post("/listings/{id_listing}/accept/{id_offer}", tags=["Transakcje z dokumentacji"])
+def accept_offer(id_listing: int, id_offer: int, db: Session = Depends(get_db)):
+    """
+    **Transakcja 3:** Wywołuje procedurę składowaną `accept_offer_and_close_listing`,
+    która zamyka ogłoszenie (`COMPLETED`), zatwierdza wybraną ofertę i dezaktywuje pozostałe.
+    """
+    try:
+        db.execute(
+            text("CALL accept_offer_and_close_listing(:p_id_listing, :p_id_offer)"),
+            {"p_id_listing": id_listing, "p_id_offer": id_offer}
+        )
+        db.commit()
+        return {
+            "message": f"Oferta {id_offer} została zaakceptowana, a ogłoszenie {id_listing} zamknięte (COMPLETED)."
+        }
+    except DBAPIError as e:
+        db.rollback()
+        # Przechwycenie komunikatu RAISE EXCEPTION z procedury PostgreSQL
+        error_msg = str(e.orig).split("\n")[0]
+        raise HTTPException(status_code=400, detail=error_msg)
+
+
+# =====================================================================
+# POZOSTAŁE ENDPOINTY UŻYTKOWE (Katalog, Ogłoszenia, Oferty, Rejestracja)
+# =====================================================================
+@app.get("/cards", tags=["Katalog i ogłoszenia"])
 def get_cards(db: Session = Depends(get_db)):
+    """Pobiera katalog wszystkich aktywnych kart wraz z nazwą zestawu."""
     query = text("""
         SELECT c.id_card, c.card_name, c.rarity, c.card_number, c.image_url,
                s.set_code, s.set_name
@@ -29,19 +203,179 @@ def get_cards(db: Session = Depends(get_db)):
         WHERE c.is_active = TRUE
         ORDER BY c.id_card
     """)
-    result = db.execute(query).mappings().all()
-    return list(result)
+    return list(db.execute(query).mappings().all())
 
-@app.get("/listings")
-def get_listings(db: Session = Depends(get_db)):
-    query = text("""
+
+@app.get("/listings", tags=["Katalog i ogłoszenia"])
+def get_listings(
+    listing_type: Optional[str] = Query(default=None, pattern="^(WTS|WTT|WTB)$", description="Filtruj po typie: WTS, WTT lub WTB"),
+    city: Optional[str] = Query(default=None, description="Filtruj po mieście autora (np. Wrocław)"),
+    db: Session = Depends(get_db)
+):
+    """Pobiera listę aktywnych ogłoszeń wraz z danymi profilu autora."""
+    sql = """
         SELECT l.id_listing, l.type, l.price, l.description, l.status, l.created_at,
                up.nickname AS author_nickname, up.city AS author_city
         FROM listings l
         JOIN users u ON l.id_user = u.id_user
         JOIN user_profiles up ON u.id_user = up.id_user
         WHERE l.is_active = TRUE
-        ORDER BY l.created_at DESC
-    """)
-    result = db.execute(query).mappings().all()
-    return list(result)
+    """
+    params = {}
+    if listing_type:
+        sql += " AND l.type = :listing_type"
+        params["listing_type"] = listing_type
+    if city:
+        sql += " AND up.city ILIKE :city"
+        params["city"] = f"%{city}%"
+
+    sql += " ORDER BY l.created_at DESC"
+    return list(db.execute(text(sql), params).mappings().all())
+
+
+@app.get("/listings/{id_listing}", tags=["Katalog i ogłoszenia"])
+def get_listing_details(id_listing: int, db: Session = Depends(get_db)):
+    """Pobiera szczegóły ogłoszenia wraz z kartami oferowanymi, poszukiwanymi i złożonymi ofertami."""
+    listing = db.execute(
+        text("""
+            SELECT l.id_listing, l.id_user, l.type, l.price, l.description, l.status, l.created_at,
+                   up.nickname AS author_nickname, up.discord_handle, up.city
+            FROM listings l
+            JOIN user_profiles up ON l.id_user = up.id_user
+            WHERE l.id_listing = :id AND l.is_active = TRUE
+        """),
+        {"id": id_listing}
+    ).mappings().first()
+
+    if not listing:
+        raise HTTPException(status_code=404, detail="Ogłoszenie nie zostało znalezione.")
+
+    offered = db.execute(
+        text("""
+            SELECT c.id_card, c.card_name, c.card_number, c.image_url, cond.code AS condition, loc.quantity
+            FROM listing_offered_cards loc
+            JOIN cards c ON loc.id_card = c.id_card
+            JOIN conditions cond ON loc.id_condition = cond.id_condition
+            WHERE loc.id_listing = :id
+        """),
+        {"id": id_listing}
+    ).mappings().all()
+
+    wanted = db.execute(
+        text("""
+            SELECT c.id_card, c.card_name, c.card_number, c.image_url
+            FROM listing_wanted_cards lwc
+            JOIN cards c ON lwc.id_card = c.id_card
+            WHERE lwc.id_listing = :id
+        """),
+        {"id": id_listing}
+    ).mappings().all()
+
+    offers = db.execute(
+        text("""
+            SELECT o.id_offer, o.id_buyer, up.nickname AS buyer_nickname, o.message, o.offered_price, o.is_active, o.created_at
+            FROM offers o
+            JOIN user_profiles up ON o.id_buyer = up.id_user
+            WHERE o.id_listing = :id
+            ORDER BY o.created_at DESC
+        """),
+        {"id": id_listing}
+    ).mappings().all()
+
+    return {
+        **dict(listing),
+        "offered_cards": list(offered),
+        "wanted_cards": list(wanted),
+        "offers": list(offers)
+    }
+
+
+@app.post("/listings/{id_listing}/offers", status_code=201, tags=["Oferty i użytkownicy"])
+def create_offer(id_listing: int, payload: OfferCreate, db: Session = Depends(get_db)):
+    """Składa ofertę pod wybranym ogłoszeniem (z walidacją statusu oraz blokadą oferty własnej)."""
+    listing = db.execute(
+        text("SELECT id_listing, id_user, status, is_active FROM listings WHERE id_listing = :id"),
+        {"id": id_listing}
+    ).first()
+
+    if not listing or not listing.is_active:
+        raise HTTPException(status_code=404, detail="Ogłoszenie nie istnieje.")
+    if listing.status != "ACTIVE":
+        raise HTTPException(status_code=400, detail=f"Nie można złożyć oferty — ogłoszenie ma status {listing.status}.")
+    if listing.id_user == payload.id_buyer:
+        raise HTTPException(status_code=400, detail="Nie możesz złożyć oferty pod własnym ogłoszeniem.")
+
+    buyer = db.execute(
+        text("SELECT id_user FROM users WHERE id_user = :id AND is_active = TRUE"),
+        {"id": payload.id_buyer}
+    ).first()
+    if not buyer:
+        raise HTTPException(status_code=404, detail="Kupujący o podanym ID nie istnieje.")
+
+    new_offer = db.execute(
+        text("""
+            INSERT INTO offers (id_listing, id_buyer, message, offered_price, is_active, created_at, updated_at)
+            VALUES (:id_listing, :id_buyer, :message, :offered_price, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+            RETURNING id_offer
+        """),
+        {
+            "id_listing": id_listing,
+            "id_buyer": payload.id_buyer,
+            "message": payload.message,
+            "offered_price": payload.offered_price
+        }
+    ).first()
+    db.commit()
+
+    return {"message": "Oferta została wysłana.", "id_offer": new_offer.id_offer}
+
+
+@app.post("/users", status_code=201, tags=["Oferty i użytkownicy"])
+def register_user(payload: UserCreate, db: Session = Depends(get_db)):
+    """Rejestruje nowego użytkownika i tworzy jego profil"""
+    try:
+        password_hash = hashlib.sha256(payload.password.encode()).hexdigest()
+        user_row = db.execute(
+            text("""
+                INSERT INTO users (email, password_hash)
+                VALUES (:email, :password_hash)
+                RETURNING id_user
+            """),
+            {"email": payload.email, "password_hash": password_hash}
+        ).first()
+
+        db.execute(
+            text("""
+                INSERT INTO user_profiles (id_user, nickname, discord_handle, city, bio)
+                VALUES (:id_user, :nickname, :discord_handle, :city, :bio)
+            """),
+            {
+                "id_user": user_row.id_user,
+                "nickname": payload.nickname,
+                "discord_handle": payload.discord_handle,
+                "city": payload.city,
+                "bio": payload.bio
+            }
+        )
+        db.commit()
+        return {"message": "Konto i profil zostały utworzone.", "id_user": user_row.id_user}
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Podany adres e-mail lub pseudonim (nickname) jest już zajęty.")
+
+
+@app.delete("/listings/{id_listing}", tags=["Katalog i ogłoszenia"])
+def cancel_listing(id_listing: int, db: Session = Depends(get_db)):
+    """Miękko usuwa / anuluje ogłoszenie (`status = 'CANCELLED'`, `is_active = FALSE`)."""
+    result = db.execute(
+        text("""
+            UPDATE listings
+            SET status = 'CANCELLED', is_active = FALSE, updated_at = CURRENT_TIMESTAMP
+            WHERE id_listing = :id AND is_active = TRUE
+        """),
+        {"id": id_listing}
+    )
+    db.commit()
+    if result.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Ogłoszenie nie istnieje lub zostało już usunięte.")
+    return {"message": f"Ogłoszenie {id_listing} zostało anulowane."}
