@@ -1,0 +1,18 @@
+services:
+  db:
+    image: postgres:16
+    platform: linux/amd64
+    container_name: poketrade_db
+    restart: always
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: haslo123
+      POSTGRES_DB: poketrade
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql
+
+volumes:
+  pgdata:
