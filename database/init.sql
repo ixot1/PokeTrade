@@ -93,3 +93,32 @@ CREATE TABLE offers (
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
     updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL
 );
+
+CREATE OR REPLACE PROCEDURE accept_offer_and_close_listing(
+    p_id_listing INT,
+    p_id_offer INT
+)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    UPDATE listings
+    SET status = 'COMPLETED', updated_at = CURRENT_TIMESTAMP
+    WHERE id_listing = p_id_listing AND status = 'ACTIVE';
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Transakcja przerwana: Ogłoszenie % nie istnieje lub nie jest aktywne.', p_id_listing;
+    END IF;
+
+    UPDATE offers
+    SET is_active = TRUE, updated_at = CURRENT_TIMESTAMP
+    WHERE id_offer = p_id_offer AND id_listing = p_id_listing;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Transakcja przerwana: Oferta % nie należy do ogłoszenia %.', p_id_offer, p_id_listing;
+    END IF;
+
+    UPDATE offers
+    SET is_active = FALSE, updated_at = CURRENT_TIMESTAMP
+    WHERE id_listing = p_id_listing AND id_offer != p_id_offer;
+END;
+$$;
