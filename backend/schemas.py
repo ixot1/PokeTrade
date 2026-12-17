@@ -1,10 +1,27 @@
-from pydantic import BaseModel, Field, model_validator, EmailStr
+from pydantic import BaseModel, Field, model_validator, EmailStr, field_validator
 from typing import Optional, List, Literal
 from decimal import Decimal
 
 class UserLogin(BaseModel):
-    email: EmailStr
-    password: str = Field(..., min_length=1)
+    email: str = Field(..., min_length=3, max_length=255, description="Np. example@example.com")
+    password: str = Field(..., min_length=1, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if "@" not in cleaned or "." not in cleaned.split("@")[-1]:
+            raise ValueError("Podaj prosty poprawny adres e-mail, np. example@example.com.")
+        return cleaned
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "email": "example@example.com",
+                "password": "password123"
+            }
+        }
+    }
 
 class UserProfileUpdate(BaseModel):
     nickname: Optional[str] = Field(default=None, min_length=1, max_length=50)
@@ -76,9 +93,30 @@ class OfferCreate(BaseModel):
 
 
 class UserCreate(BaseModel):
-    email: str = Field(..., pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$", description="Adres e-mail użytkownika")
-    password: str = Field(..., min_length=6, max_length=100, description="Hasło (min. 6 znaków)")
+    email: str = Field(..., min_length=3, max_length=255, description="Adres e-mail użytkownika")
+    password: str = Field(..., min_length=4, max_length=100, description="Hasło (min. 4 znaki)")
     nickname: str = Field(..., min_length=3, max_length=50, description="Unikalny pseudonim w serwisie")
     discord_handle: Optional[str] = Field(default=None, max_length=50)
     city: Optional[str] = Field(default=None, max_length=100)
     bio: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, v: str) -> str:
+        cleaned = v.strip().lower()
+        if "@" not in cleaned or "." not in cleaned.split("@")[-1]:
+            raise ValueError("Podaj poprawny adres e-mail, np. example@example.com.")
+        return cleaned
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "email": "example@example.com",
+                "password": "password123",
+                "nickname": "AshKetchum",
+                "discord_handle": "ash#1234",
+                "city": "Wrocław",
+                "bio": "Kolekcjonuję karty z serii 151."
+            }
+        }
+    }
