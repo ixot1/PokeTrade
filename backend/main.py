@@ -223,12 +223,66 @@ def get_market_stats(
 # =====================================================================
 # TRANSAKCJA 3: Procedura akceptacji oferty
 # =====================================================================
-@app.post("/listings/{id_listing}/accept/{id_offer}", tags=["Transakcje z dokumentacji"])
-def accept_offer(id_listing: int, id_offer: int, db: Session = Depends(get_db)):
+@app.post(
+    "/listings/{id_listing}/accept/{id_offer}",
+    tags=["Transakcje z dokumentacji"],
+    responses={
+        400: {"description": "Ogłoszenie nie jest ACTIVE, oferta nie jest aktywna lub błąd procedury SQL"},
+        403: {"description": "Brak uprawnień (użytkownik nie jest autorem ogłoszenia)"},
+        404: {"description": "Ogłoszenie lub oferta nie istnieje albo oferta nie należy do ogłoszenia"},
+    }
+)
+def accept_offer(
+    id_listing: int,
+    id_offer: int,
+    id_user: int = Query(..., gt=0, description="ID autora ogłoszenia akceptującego ofertę"),
+    db: Session = Depends(get_db)
+):
     """
-    **Transakcja 3:** Wywołuje procedurę składowaną `accept_offer_and_close_listing`,
-    która zamyka ogłoszenie (`COMPLETED`), zatwierdza wybraną ofertę i dezaktywuje pozostałe.
+    **Transakcja 3:** Waliduje ogłoszenie, autora i ofertę, a następnie wywołuje
+    procedurę składowaną `accept_offer_and_close_listing`, która zamyka ogłoszenie
+    (`COMPLETED`), zatwierdza wybraną ofertę i dezaktywuje pozostałe.
     """
+    listing = db.execute(
+        text("SELECT id_listing, id_user, status, is_active FROM listings WHERE id_listing = :id"),
+        {"id": id_listing}
+    ).first()
+
+    if not listing or not listing.is_active:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Aktywne ogłoszenie o ID {id_listing} nie istnieje."
+        )
+
+    if listing.id_user != id_user:
+        raise HTTPException(
+            status_code=403,
+            detail="Tylko autor ogłoszenia może zaakceptować ofertę."
+        )
+
+    if listing.status != "ACTIVE":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Nie można zaakceptować oferty — ogłoszenie ma status {listing.status}."
+        )
+
+    offer = db.execute(
+        text("SELECT id_offer, id_listing, is_active FROM offers WHERE id_offer = :id_offer"),
+        {"id_offer": id_offer}
+    ).first()
+
+    if not offer or offer.id_listing != id_listing:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Oferta o ID {id_offer} nie istnieje w ogłoszeniu {id_listing}."
+        )
+
+    if not offer.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Oferta o ID {id_offer} jest już nieaktywna."
+        )
+
     try:
         db.execute(
             text("CALL accept_offer_and_close_listing(:p_id_listing, :p_id_offer)"),
@@ -240,8 +294,7 @@ def accept_offer(id_listing: int, id_offer: int, db: Session = Depends(get_db)):
         }
     except DBAPIError as e:
         db.rollback()
-        # Przechwycenie komunikatu RAISE EXCEPTION z procedury PostgreSQL
-        error_msg = str(e.orig).split("\n")[0]
+        error_msg = str(e.orig).split("\n")[0] if e.orig else str(e)
         raise HTTPException(status_code=400, detail=error_msg)
 
 
@@ -284,22 +337,33 @@ def get_cards(
 @app.get("/listings", tags=["Katalog i ogłoszenia"])
 def get_listings(
     listing_type: Optional[str] = Query(default=None, pattern="^(WTS|WTT|WTB)$", description="Filtruj po typie: WTS, WTT lub WTB"),
+    status: Optional[str] = Query(default="ACTIVE", pattern="^(ACTIVE|COMPLETED|CANCELLED)$", description="Filtruj po statusie: ACTIVE, COMPLETED lub CANCELLED"),
     city: Optional[str] = Query(default=None, description="Filtruj po mieście autora (np. Wrocław)"),
+    include_inactive: bool = Query(default=False, description="Czy uwzględnić ogłoszenia z is_active = FALSE (np. anulowane)"),
     db: Session = Depends(get_db)
 ):
-    """Pobiera listę aktywnych ogłoszeń wraz z danymi profilu autora."""
+    """Pobiera listę ogłoszeń wraz z danymi profilu autora i obsługą filtrów."""
     sql = """
-        SELECT l.id_listing, l.type, l.price, l.description, l.status, l.created_at,
+        SELECT l.id_listing, l.type, l.price, l.description, l.status, l.is_active, l.created_at,
                up.nickname AS author_nickname, up.city AS author_city
         FROM listings l
         JOIN users u ON l.id_user = u.id_user
         JOIN user_profiles up ON u.id_user = up.id_user
-        WHERE l.is_active = TRUE
+        WHERE 1=1
     """
     params = {}
+
+    if not include_inactive:
+        sql += " AND l.is_active = TRUE"
+
+    if status:
+        sql += " AND l.status = :status"
+        params["status"] = status
+
     if listing_type:
         sql += " AND l.type = :listing_type"
         params["listing_type"] = listing_type
+
     if city:
         sql += " AND up.city ILIKE :city"
         params["city"] = f"%{city}%"
@@ -365,20 +429,46 @@ def get_listing_details(id_listing: int, db: Session = Depends(get_db)):
     }
 
 
-@app.post("/listings/{id_listing}/offers", status_code=201, tags=["Oferty i użytkownicy"])
+@app.post(
+    "/listings/{id_listing}/offers",
+    status_code=201,
+    tags=["Oferty i użytkownicy"],
+    responses={
+        400: {"description": "Niepoprawny status ogłoszenia, oferta własna, brak ceny lub duplikat aktywnej oferty"},
+        404: {"description": "Ogłoszenie lub kupujący nie istnieje albo jest nieaktywny"},
+    }
+)
 def create_offer(id_listing: int, payload: OfferCreate, db: Session = Depends(get_db)):
-    """Składa ofertę pod wybranym ogłoszeniem (z walidacją statusu oraz blokadą oferty własnej)."""
+    """
+    Składa ofertę pod wybranym ogłoszeniem z walidacją ogłoszenia, autora,
+    kupującego, spójności ceny z typem ogłoszenia oraz blokadą duplikatów aktywnych ofert.
+    """
     listing = db.execute(
-        text("SELECT id_listing, id_user, status, is_active FROM listings WHERE id_listing = :id"),
+        text("SELECT id_listing, id_user, type, status, is_active FROM listings WHERE id_listing = :id"),
         {"id": id_listing}
     ).first()
 
     if not listing or not listing.is_active:
         raise HTTPException(status_code=404, detail="Ogłoszenie nie istnieje.")
     if listing.status != "ACTIVE":
-        raise HTTPException(status_code=400, detail=f"Nie można złożyć oferty — ogłoszenie ma status {listing.status}.")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Nie można złożyć oferty — ogłoszenie ma status {listing.status}."
+        )
     if listing.id_user == payload.id_buyer:
         raise HTTPException(status_code=400, detail="Nie możesz złożyć oferty pod własnym ogłoszeniem.")
+
+    if listing.type in ("WTS", "WTB") and payload.offered_price is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Dla ogłoszenia typu {listing.type} wymagane jest podanie kwoty (offered_price)."
+        )
+
+    if listing.type == "WTT" and payload.offered_price is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="Dla ogłoszenia typu WTT (wymiana) nie należy podawać kwoty (offered_price)."
+        )
 
     buyer = db.execute(
         text("SELECT id_user FROM users WHERE id_user = :id AND is_active = TRUE"),
@@ -387,22 +477,39 @@ def create_offer(id_listing: int, payload: OfferCreate, db: Session = Depends(ge
     if not buyer:
         raise HTTPException(status_code=404, detail="Kupujący o podanym ID nie istnieje.")
 
-    new_offer = db.execute(
+    existing_active_offer = db.execute(
         text("""
-            INSERT INTO offers (id_listing, id_buyer, message, offered_price, is_active, created_at, updated_at)
-            VALUES (:id_listing, :id_buyer, :message, :offered_price, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-            RETURNING id_offer
+            SELECT id_offer FROM offers
+            WHERE id_listing = :id_listing AND id_buyer = :id_buyer AND is_active = TRUE
         """),
-        {
-            "id_listing": id_listing,
-            "id_buyer": payload.id_buyer,
-            "message": payload.message,
-            "offered_price": payload.offered_price
-        }
+        {"id_listing": id_listing, "id_buyer": payload.id_buyer}
     ).first()
-    db.commit()
+    if existing_active_offer:
+        raise HTTPException(
+            status_code=400,
+            detail="Masz już aktywną ofertę pod tym ogłoszeniem."
+        )
 
-    return {"message": "Oferta została wysłana.", "id_offer": new_offer.id_offer}
+    try:
+        new_offer = db.execute(
+            text("""
+                INSERT INTO offers (id_listing, id_buyer, message, offered_price, is_active, created_at, updated_at)
+                VALUES (:id_listing, :id_buyer, :message, :offered_price, TRUE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                RETURNING id_offer
+            """),
+            {
+                "id_listing": id_listing,
+                "id_buyer": payload.id_buyer,
+                "message": payload.message,
+                "offered_price": payload.offered_price
+            }
+        ).first()
+        db.commit()
+
+        return {"message": "Oferta została wysłana.", "id_offer": new_offer.id_offer}
+    except IntegrityError as e:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=f"Naruszenie więzów spójności bazy danych: {str(e.orig)}")
 
 
 @app.post("/users", status_code=201, tags=["Oferty i użytkownicy"])
