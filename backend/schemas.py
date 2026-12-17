@@ -1,6 +1,10 @@
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, model_validator, EmailStr
 from typing import Optional, List, Literal
 from decimal import Decimal
+
+class UserLogin(BaseModel):
+    email: EmailStr
+    password: str = Field(..., min_length=1)
 
 class UserProfileUpdate(BaseModel):
     nickname: Optional[str] = Field(default=None, min_length=1, max_length=50)

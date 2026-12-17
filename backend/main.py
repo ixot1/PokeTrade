@@ -7,7 +7,7 @@ from typing import Optional
 import hashlib
 
 from database import get_db
-from schemas import ListingCreate, OfferCreate, UserCreate, UserProfileUpdate
+from schemas import ListingCreate, OfferCreate, UserCreate, UserProfileUpdate, UserLogin
 
 app = FastAPI(
     title="PokeTrade API",
@@ -847,3 +847,104 @@ def update_user_profile(
             status_code=400,
             detail="Podany pseudonim (nickname) jest już zajęty przez innego użytkownika."
         )
+
+@app.post(
+    "/users/login",
+    tags=["Oferty i użytkownicy"],
+    responses={
+        401: {"description": "Nieprawidłowy adres e-mail lub hasło"},
+        403: {"description": "Konto użytkownika jest nieaktywne"},
+    }
+)
+def login_user(payload: UserLogin, db: Session = Depends(get_db)):
+    """
+    Weryfikuje dane logowania użytkownika (`email` + hasło) i zwraca podstawowe dane konta oraz profilu (bez hasła).
+    """
+    normalized_email = payload.email.strip().lower()
+    password_hash = hashlib.sha256(payload.password.encode()).hexdigest()
+
+    user = db.execute(
+        text("""
+            SELECT u.id_user, u.email, u.password_hash, u.is_active,
+                   up.nickname, up.discord_handle, up.city, up.bio
+            FROM users u
+            LEFT JOIN user_profiles up ON u.id_user = up.id_user
+            WHERE LOWER(u.email) = :email
+        """),
+        {"email": normalized_email}
+    ).mappings().first()
+
+    if not user or user["password_hash"] != password_hash:
+        raise HTTPException(
+            status_code=401,
+            detail="Nieprawidłowy adres e-mail lub hasło."
+        )
+
+    if not user["is_active"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Konto użytkownika jest nieaktywne."
+        )
+
+    return {
+        "message": "Zalogowano pomyślnie.",
+        "user": {
+            "id_user": user["id_user"],
+            "email": user["email"],
+            "nickname": user["nickname"],
+            "discord_handle": user["discord_handle"],
+            "city": user["city"],
+            "bio": user["bio"],
+        }
+    }
+
+@app.get(
+    "/users/{id_user}/offers",
+    tags=["Oferty i użytkownicy"],
+    responses={
+        404: {"description": "Użytkownik nie istnieje lub jest nieaktywny"},
+    }
+)
+def get_user_offers(
+    id_user: int,
+    only_active: bool = Query(default=False, description="Zwróć tylko aktywne oferty (is_active = TRUE)"),
+    include_inactive_user: bool = Query(default=False, description="Czy uwzględnić nieaktywnego użytkownika"),
+    db: Session = Depends(get_db)
+):
+    """
+    Zwraca listę ofert złożonych przez wskazanego użytkownika wraz z podstawowymi informacjami o ogłoszeniu.
+    """
+    user = db.execute(
+        text("SELECT id_user, is_active FROM users WHERE id_user = :id_user"),
+        {"id_user": id_user}
+    ).first()
+
+    if not user or (not user.is_active and not include_inactive_user):
+        raise HTTPException(
+            status_code=404,
+            detail=f"Użytkownik o ID {id_user} nie istnieje lub jest nieaktywny."
+        )
+
+    sql = """
+        SELECT o.id_offer, o.id_listing, o.message, o.offered_price,
+               o.is_active, o.created_at, o.updated_at,
+               l.type AS listing_type, l.status AS listing_status, l.price AS listing_price,
+               up.nickname AS listing_author_nickname
+        FROM offers o
+        JOIN listings l ON o.id_listing = l.id_listing
+        JOIN user_profiles up ON l.id_user = up.id_user
+        WHERE o.id_buyer = :id_user
+    """
+    params = {"id_user": id_user}
+
+    if only_active:
+        sql += " AND o.is_active = TRUE"
+
+    sql += " ORDER BY o.created_at DESC, o.id_offer DESC"
+    offers = list(db.execute(text(sql), params).mappings().all())
+
+    return {
+        "id_user": id_user,
+        "count": len(offers),
+        "offers": offers
+    }

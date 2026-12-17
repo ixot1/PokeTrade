@@ -21,6 +21,7 @@ Backend do systemu wymiany kart TCG (Trading Card Game), zbudowany w oparciu o F
 ### Struktura projektu
 
 * `main.py` – główny plik aplikacji FastAPI z endpointami
+* `schemas.py` – modele Pydantic definiujące schematy i walidację danych wejściowych/wyjściowych API
 * `database.py` – konfiguracja połączenia z bazą danych
 * `docker-compose.yml` – definicja kontenera PostgreSQL
 * `database/init.sql` – skrypt tworzący schemat bazy danych (tabele, relacje, procedury)
@@ -64,6 +65,8 @@ docker exec -i poketrade_db psql -U <POSTGRES_USER> -d <POSTGRES_DB> < database/
 ```
 
 *(W Windows PowerShell: `Get-Content database/seed.sql | docker exec -i poketrade_db psql -U <POSTGRES_USER> -d <POSTGRES_DB>`)*
+
+> **Uwaga:** Skrypt `database/seed.sql` jest przeznaczony do uruchamiania na świeżej lub wcześniej wyczyszczonej bazie danych — ponowne uruchomienie na już wypełnionych tabelach może spowodować błędy naruszenia ograniczeń unikalności (`UNIQUE`).
 
 #### 5. Utwórz środowisko wirtualne i zainstaluj zależności
 
@@ -111,6 +114,7 @@ A TCG (Trading Card Game) trading backend built with FastAPI and a PostgreSQL re
 ### Project Structure
 
 * `main.py` – main FastAPI application file with endpoints
+* `schemas.py` – Pydantic models defining API request/response schemas and validation
 * `database.py` – database connection configuration (requires `DATABASE_URL` in `.env`)
 * `docker-compose.yml` – PostgreSQL container definition
 * `database/init.sql` – script creating the database schema (tables, relations, stored procedures)
@@ -154,6 +158,8 @@ docker exec -i poketrade_db psql -U <POSTGRES_USER> -d <POSTGRES_DB> < database/
 ```
 
 *(On Windows PowerShell: `Get-Content database/seed.sql | docker exec -i poketrade_db psql -U <POSTGRES_USER> -d <POSTGRES_DB>`)*
+
+> **Note:** `database/seed.sql` is intended to be run on a fresh or cleared database — running it again on already populated tables may cause `UNIQUE` constraint violations.
 
 #### 5. Create a virtual environment and install dependencies
 
