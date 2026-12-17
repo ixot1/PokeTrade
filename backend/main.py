@@ -24,18 +24,249 @@ app.add_middleware(
 )
 
 
-@app.get("/", tags=["Status"])
+# 1. GET /
+@app.get("/")
 def root():
     return {"status": "ok", "message": "PokeTrade API działa poprawnie!"}
 
 
-# =====================================================================
-# TRANSAKCJA 1: Dodanie nowego ogłoszenia (listings + karty powiązane)
-# =====================================================================
+# 2. POST /users
+@app.post("/users", status_code=201)
+def register_user(payload: UserCreate, db: Session = Depends(get_db)):
+    """Rejestruje nowego użytkownika i tworzy jego profil"""
+    try:
+        password_hash = hashlib.sha256(payload.password.encode()).hexdigest()
+        user_row = db.execute(
+            text("""
+                INSERT INTO users (email, password_hash)
+                VALUES (:email, :password_hash)
+                RETURNING id_user
+            """),
+            {"email": payload.email, "password_hash": password_hash}
+        ).first()
+
+        db.execute(
+            text("""
+                INSERT INTO user_profiles (id_user, nickname, discord_handle, city, bio)
+                VALUES (:id_user, :nickname, :discord_handle, :city, :bio)
+            """),
+            {
+                "id_user": user_row.id_user,
+                "nickname": payload.nickname,
+                "discord_handle": payload.discord_handle,
+                "city": payload.city,
+                "bio": payload.bio
+            }
+        )
+        db.commit()
+        return {"message": "Konto i profil zostały utworzone.", "id_user": user_row.id_user}
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=400, detail="Podany adres e-mail lub pseudonim (nickname) jest już zajęty.")
+
+
+# 3. GET /users
+@app.get("/users")
+def get_users(
+    include_inactive: bool = Query(default=False, description="Czy uwzględnić nieaktywnych użytkowników"),
+    db: Session = Depends(get_db)
+):
+    """Pobiera listę użytkowników wraz z danymi ich profili (bez hasła)."""
+    sql = """
+        SELECT u.id_user, u.email, u.is_active, u.created_at,
+               up.nickname, up.discord_handle, up.city, up.bio
+        FROM users u
+        LEFT JOIN user_profiles up ON u.id_user = up.id_user
+    """
+    params = {}
+    if not include_inactive:
+        sql += " WHERE u.is_active = TRUE"
+
+    sql += " ORDER BY u.id_user"
+    return list(db.execute(text(sql), params).mappings().all())
+
+
+# 4. POST /users/login
+@app.post(
+    "/users/login",
+    responses={
+        401: {"description": "Nieprawidłowy adres e-mail lub hasło"},
+        403: {"description": "Konto użytkownika jest nieaktywne"},
+    }
+)
+def login_user(payload: UserLogin, db: Session = Depends(get_db)):
+    """
+    Weryfikuje dane logowania użytkownika (`email` + hasło) i zwraca podstawowe dane konta oraz profilu (bez hasła).
+    """
+    normalized_email = payload.email.strip().lower()
+    password_hash = hashlib.sha256(payload.password.encode()).hexdigest()
+
+    user = db.execute(
+        text("""
+            SELECT u.id_user, u.email, u.password_hash, u.is_active,
+                   up.nickname, up.discord_handle, up.city, up.bio
+            FROM users u
+            LEFT JOIN user_profiles up ON u.id_user = up.id_user
+            WHERE LOWER(u.email) = :email
+        """),
+        {"email": normalized_email}
+    ).mappings().first()
+
+    if not user or user["password_hash"] != password_hash:
+        raise HTTPException(
+            status_code=401,
+            detail="Nieprawidłowy adres e-mail lub hasło."
+        )
+
+    if not user["is_active"]:
+        raise HTTPException(
+            status_code=403,
+            detail="Konto użytkownika jest nieaktywne."
+        )
+
+    return {
+        "message": "Zalogowano pomyślnie.",
+        "user": {
+            "id_user": user["id_user"],
+            "email": user["email"],
+            "nickname": user["nickname"],
+            "discord_handle": user["discord_handle"],
+            "city": user["city"],
+            "bio": user["bio"],
+        }
+    }
+
+
+# 5. PATCH /users/{id_user}/profile
+@app.patch(
+    "/users/{id_user}/profile",
+    responses={
+        400: {"description": "Brak pól do aktualizacji lub zajęty nickname"},
+        404: {"description": "Aktywny użytkownik lub profil nie istnieje"},
+    }
+)
+def update_user_profile(
+    id_user: int,
+    payload: UserProfileUpdate,
+    db: Session = Depends(get_db)
+):
+    """
+    Aktualizuje wybrane pola profilu użytkownika (`nickname`, `discord_handle`, `city`, `bio`).
+    Sprawdza aktywność użytkownika, unikalność pseudonimu oraz długości pól.
+    """
+    user = db.execute(
+        text("SELECT id_user, is_active FROM users WHERE id_user = :id_user"),
+        {"id_user": id_user}
+    ).first()
+
+    if not user or not user.is_active:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Aktywny użytkownik o ID {id_user} nie istnieje."
+        )
+
+    profile = db.execute(
+        text("SELECT id_user FROM user_profiles WHERE id_user = :id_user"),
+        {"id_user": id_user}
+    ).first()
+
+    if not profile:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Profil dla użytkownika o ID {id_user} nie istnieje."
+        )
+
+    updates = []
+    params = {"id_user": id_user}
+
+    if payload.nickname is not None:
+        cleaned_nickname = payload.nickname.strip()
+        if not cleaned_nickname:
+            raise HTTPException(status_code=400, detail="Pseudonim (nickname) nie może być pusty.")
+        updates.append("nickname = :nickname")
+        params["nickname"] = cleaned_nickname
+
+    if payload.discord_handle is not None:
+        cleaned_discord = payload.discord_handle.strip()
+        updates.append("discord_handle = :discord_handle")
+        params["discord_handle"] = cleaned_discord or None
+
+    if payload.city is not None:
+        cleaned_city = payload.city.strip()
+        updates.append("city = :city")
+        params["city"] = cleaned_city or None
+
+    if payload.bio is not None:
+        updates.append("bio = :bio")
+        params["bio"] = payload.bio
+
+    if not updates:
+        raise HTTPException(
+            status_code=400,
+            detail="Podaj co najmniej jedno pole do aktualizacji."
+        )
+
+    updates.append("updated_at = CURRENT_TIMESTAMP")
+
+    try:
+        sql = f"""
+            UPDATE user_profiles
+            SET {", ".join(updates)}
+            WHERE id_user = :id_user
+            RETURNING id_user, nickname, discord_handle, city, bio, updated_at
+        """
+        updated_row = db.execute(text(sql), params).mappings().first()
+        db.commit()
+        return {
+            "message": "Profil użytkownika został zaktualizowany.",
+            "profile": dict(updated_row)
+        }
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=400,
+            detail="Podany pseudonim (nickname) jest już zajęty przez innego użytkownika."
+        )
+
+
+# 6. GET /cards
+@app.get("/cards")
+def get_cards(
+    set_code: Optional[str] = Query(default=None, description="Filtruj po kodzie zestawu (np. MEW)"),
+    rarity: Optional[str] = Query(default=None, description="Filtruj po rzadkości karty (np. Illustration Rare)"),
+    search: Optional[str] = Query(default=None, description="Szukaj po fragmencie nazwy lub numeru karty (np. Pikachu, 173/165)"),
+    db: Session = Depends(get_db)
+):
+    """Pobiera katalog aktywnych kart wraz z nazwą zestawu. Bez parametrów zwraca wszystkie karty."""
+    sql = """
+        SELECT c.id_card, c.card_name, c.rarity, c.card_number, c.image_url,
+               s.set_code, s.set_name
+        FROM cards c
+        JOIN card_sets s ON c.id_set = s.id_set
+        WHERE c.is_active = TRUE
+    """
+    params = {}
+
+    if set_code:
+        sql += " AND s.set_code ILIKE :set_code"
+        params["set_code"] = set_code
+
+    if rarity:
+        sql += " AND c.rarity ILIKE :rarity"
+        params["rarity"] = f"%{rarity}%"
+
+    if search:
+        sql += " AND (c.card_name ILIKE :search OR c.card_number ILIKE :search)"
+        params["search"] = f"%{search}%"
+
+    sql += " ORDER BY c.id_card"
+    return list(db.execute(text(sql), params).mappings().all())
+
+
+# 7. POST /listings
 @app.post(
     "/listings",
     status_code=201,
-    tags=["Transakcje z dokumentacji"],
     responses={
         400: {"description": "Błędna konfiguracja ogłoszenia, duplikaty kart lub naruszenie więzów bazy"},
         404: {"description": "Nieaktywny/nieistniejący użytkownik, karta lub stan karty"},
@@ -178,163 +409,8 @@ def create_listing(payload: ListingCreate, db: Session = Depends(get_db)):
         raise HTTPException(status_code=400, detail=f"Naruszenie więzów spójności bazy danych: {str(e.orig)}")
 
 
-# =====================================================================
-# TRANSAKCJA 2: Agregacja rynku kart (JOIN, GROUP BY, HAVING)
-# =====================================================================
-@app.get("/market/stats", tags=["Transakcje z dokumentacji"])
-def get_market_stats(
-    set_name: str = Query(default="Scarlet & Violet—151", description="Nazwa zestawu kart (np. 'Scarlet & Violet—151')"),
-    min_listings: int = Query(default=2, ge=1, description="Minimalna liczba aktywnych ogłoszeń (klauzula HAVING)"),
-    db: Session = Depends(get_db)
-):
-    """
-    **Transakcja 2:** Generuje podsumowanie cenowe (MIN, MAX, AVG) dla aktywnych ogłoszeń WTS
-    z wybranego zestawu, wykorzystując `JOIN`, `GROUP BY` oraz `HAVING COUNT(l.id_listing) >= min_listings`.
-    """
-    query = text("""
-        SELECT 
-            c.card_name,
-            cs.set_name,
-            cond.code AS condition_code,
-            COUNT(l.id_listing) AS total_active_listings,
-            MIN(l.price) AS min_price,
-            MAX(l.price) AS max_price,
-            ROUND(AVG(l.price), 2) AS avg_price
-        FROM listings l
-        JOIN listing_offered_cards loc ON l.id_listing = loc.id_listing
-        JOIN cards c ON loc.id_card = c.id_card
-        JOIN card_sets cs ON c.id_set = cs.id_set
-        JOIN conditions cond ON loc.id_condition = cond.id_condition
-        WHERE l.status = 'ACTIVE' 
-          AND l.is_active = TRUE 
-          AND l.type = 'WTS'
-          AND cs.set_name = :set_name
-        GROUP BY 
-            c.card_name, 
-            cs.set_name, 
-            cond.code
-        HAVING COUNT(l.id_listing) >= :min_listings
-        ORDER BY avg_price DESC
-    """)
-    result = db.execute(query, {"set_name": set_name, "min_listings": min_listings}).mappings().all()
-    return list(result)
-
-
-# =====================================================================
-# TRANSAKCJA 3: Procedura akceptacji oferty
-# =====================================================================
-@app.post(
-    "/listings/{id_listing}/accept/{id_offer}",
-    tags=["Transakcje z dokumentacji"],
-    responses={
-        400: {"description": "Ogłoszenie nie jest ACTIVE, oferta nie jest aktywna lub błąd procedury SQL"},
-        403: {"description": "Brak uprawnień (użytkownik nie jest autorem ogłoszenia)"},
-        404: {"description": "Ogłoszenie lub oferta nie istnieje albo oferta nie należy do ogłoszenia"},
-    }
-)
-def accept_offer(
-    id_listing: int,
-    id_offer: int,
-    id_user: int = Query(..., gt=0, description="ID autora ogłoszenia akceptującego ofertę"),
-    db: Session = Depends(get_db)
-):
-    """
-    **Transakcja 3:** Waliduje ogłoszenie, autora i ofertę, a następnie wywołuje
-    procedurę składowaną `accept_offer_and_close_listing`, która zamyka ogłoszenie
-    (`COMPLETED`), zatwierdza wybraną ofertę i dezaktywuje pozostałe.
-    """
-    listing = db.execute(
-        text("SELECT id_listing, id_user, status, is_active FROM listings WHERE id_listing = :id"),
-        {"id": id_listing}
-    ).first()
-
-    if not listing or not listing.is_active:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Aktywne ogłoszenie o ID {id_listing} nie istnieje."
-        )
-
-    if listing.id_user != id_user:
-        raise HTTPException(
-            status_code=403,
-            detail="Tylko autor ogłoszenia może zaakceptować ofertę."
-        )
-
-    if listing.status != "ACTIVE":
-        raise HTTPException(
-            status_code=400,
-            detail=f"Nie można zaakceptować oferty — ogłoszenie ma status {listing.status}."
-        )
-
-    offer = db.execute(
-        text("SELECT id_offer, id_listing, is_active FROM offers WHERE id_offer = :id_offer"),
-        {"id_offer": id_offer}
-    ).first()
-
-    if not offer or offer.id_listing != id_listing:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Oferta o ID {id_offer} nie istnieje w ogłoszeniu {id_listing}."
-        )
-
-    if not offer.is_active:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Oferta o ID {id_offer} jest już nieaktywna."
-        )
-
-    try:
-        db.execute(
-            text("CALL accept_offer_and_close_listing(:p_id_listing, :p_id_offer)"),
-            {"p_id_listing": id_listing, "p_id_offer": id_offer}
-        )
-        db.commit()
-        return {
-            "message": f"Oferta {id_offer} została zaakceptowana, a ogłoszenie {id_listing} zamknięte (COMPLETED)."
-        }
-    except DBAPIError as e:
-        db.rollback()
-        error_msg = str(e.orig).split("\n")[0] if e.orig else str(e)
-        raise HTTPException(status_code=400, detail=error_msg)
-
-
-# =====================================================================
-# POZOSTAŁE ENDPOINTY UŻYTKOWE 
-# =====================================================================
-@app.get("/cards", tags=["Katalog i ogłoszenia"])
-def get_cards(
-    set_code: Optional[str] = Query(default=None, description="Filtruj po kodzie zestawu (np. MEW)"),
-    rarity: Optional[str] = Query(default=None, description="Filtruj po rzadkości karty (np. Illustration Rare)"),
-    search: Optional[str] = Query(default=None, description="Szukaj po fragmencie nazwy lub numeru karty (np. Pikachu, 173/165)"),
-    db: Session = Depends(get_db)
-):
-    """Pobiera katalog aktywnych kart wraz z nazwą zestawu. Bez parametrów zwraca wszystkie karty."""
-    sql = """
-        SELECT c.id_card, c.card_name, c.rarity, c.card_number, c.image_url,
-               s.set_code, s.set_name
-        FROM cards c
-        JOIN card_sets s ON c.id_set = s.id_set
-        WHERE c.is_active = TRUE
-    """
-    params = {}
-
-    if set_code:
-        sql += " AND s.set_code ILIKE :set_code"
-        params["set_code"] = set_code
-
-    if rarity:
-        sql += " AND c.rarity ILIKE :rarity"
-        params["rarity"] = f"%{rarity}%"
-
-    if search:
-        sql += " AND (c.card_name ILIKE :search OR c.card_number ILIKE :search)"
-        params["search"] = f"%{search}%"
-
-    sql += " ORDER BY c.id_card"
-    return list(db.execute(text(sql), params).mappings().all())
-
-
-@app.get("/listings", tags=["Katalog i ogłoszenia"])
+# 8. GET /listings
+@app.get("/listings")
 def get_listings(
     listing_type: Optional[str] = Query(default=None, pattern="^(WTS|WTT|WTB)$", description="Filtruj po typie: WTS, WTT lub WTB"),
     status: Optional[str] = Query(default="ACTIVE", pattern="^(ACTIVE|COMPLETED|CANCELLED)$", description="Filtruj po statusie: ACTIVE, COMPLETED lub CANCELLED"),
@@ -372,7 +448,8 @@ def get_listings(
     return list(db.execute(text(sql), params).mappings().all())
 
 
-@app.get("/listings/{id_listing}", tags=["Katalog i ogłoszenia"])
+# 9. GET /listings/{id_listing}
+@app.get("/listings/{id_listing}")
 def get_listing_details(id_listing: int, db: Session = Depends(get_db)):
     """Pobiera szczegóły ogłoszenia wraz z kartami oferowanymi, poszukiwanymi i złożonymi ofertami."""
     listing = db.execute(
@@ -429,10 +506,10 @@ def get_listing_details(id_listing: int, db: Session = Depends(get_db)):
     }
 
 
+# 10. POST /listings/{id_listing}/offers
 @app.post(
     "/listings/{id_listing}/offers",
     status_code=201,
-    tags=["Oferty i użytkownicy"],
     responses={
         400: {"description": "Niepoprawny status ogłoszenia, oferta własna, brak ceny lub duplikat aktywnej oferty"},
         404: {"description": "Ogłoszenie lub kupujący nie istnieje albo jest nieaktywny"},
@@ -512,180 +589,61 @@ def create_offer(id_listing: int, payload: OfferCreate, db: Session = Depends(ge
         raise HTTPException(status_code=400, detail=f"Naruszenie więzów spójności bazy danych: {str(e.orig)}")
 
 
-@app.post("/users", status_code=201, tags=["Oferty i użytkownicy"])
-def register_user(payload: UserCreate, db: Session = Depends(get_db)):
-    """Rejestruje nowego użytkownika i tworzy jego profil"""
-    try:
-        password_hash = hashlib.sha256(payload.password.encode()).hexdigest()
-        user_row = db.execute(
-            text("""
-                INSERT INTO users (email, password_hash)
-                VALUES (:email, :password_hash)
-                RETURNING id_user
-            """),
-            {"email": payload.email, "password_hash": password_hash}
-        ).first()
-
-        db.execute(
-            text("""
-                INSERT INTO user_profiles (id_user, nickname, discord_handle, city, bio)
-                VALUES (:id_user, :nickname, :discord_handle, :city, :bio)
-            """),
-            {
-                "id_user": user_row.id_user,
-                "nickname": payload.nickname,
-                "discord_handle": payload.discord_handle,
-                "city": payload.city,
-                "bio": payload.bio
-            }
-        )
-        db.commit()
-        return {"message": "Konto i profil zostały utworzone.", "id_user": user_row.id_user}
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(status_code=400, detail="Podany adres e-mail lub pseudonim (nickname) jest już zajęty.")
-
-@app.get("/users", tags=["Oferty i użytkownicy"])
-def get_users(
-    include_inactive: bool = Query(default=False, description="Czy uwzględnić nieaktywnych użytkowników"),
-    db: Session = Depends(get_db)
-):
-    """Pobiera listę użytkowników wraz z danymi ich profili (bez hasła)."""
-    sql = """
-        SELECT u.id_user, u.email, u.is_active, u.created_at,
-               up.nickname, up.discord_handle, up.city, up.bio
-        FROM users u
-        LEFT JOIN user_profiles up ON u.id_user = up.id_user
-    """
-    params = {}
-    if not include_inactive:
-        sql += " WHERE u.is_active = TRUE"
-
-    sql += " ORDER BY u.id_user"
-    return list(db.execute(text(sql), params).mappings().all())
-
-
-@app.delete("/listings/{id_listing}", tags=["Katalog i ogłoszenia"])
-def cancel_listing(
-    id_listing: int,
-    id_user: int = Query(..., gt=0, description="ID użytkownika próbującego anulować ogłoszenie"),
-    db: Session = Depends(get_db)
-):
-    """
-    Miękko usuwa / anuluje ogłoszenie (`status = 'CANCELLED'`, `is_active = FALSE`).
-    Sprawdza autora ogłoszenia oraz blokuje anulowanie nieistniejących,
-    już nieaktywnych, anulowanych lub zamkniętych (COMPLETED) ogłoszeń.
-    """
-    listing = db.execute(
-        text("SELECT id_listing, id_user, status, is_active FROM listings WHERE id_listing = :id"),
-        {"id": id_listing}
-    ).first()
-
-    if not listing:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Ogłoszenie o ID {id_listing} nie istnieje."
-        )
-
-    if listing.id_user != id_user:
-        raise HTTPException(
-            status_code=403,
-            detail="Tylko autor ogłoszenia może je anulować."
-        )
-
-    if not listing.is_active:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Ogłoszenie o ID {id_listing} jest już nieaktywne."
-        )
-
-    if listing.status == "COMPLETED":
-        raise HTTPException(
-            status_code=400,
-            detail="Nie można anulować ogłoszenia, które ma już status COMPLETED."
-        )
-
-    if listing.status == "CANCELLED":
-        raise HTTPException(
-            status_code=400,
-            detail="Ogłoszenie jest już anulowane (CANCELLED)."
-        )
-
-    db.execute(
-        text("""
-            UPDATE listings
-            SET status = 'CANCELLED', is_active = FALSE, updated_at = CURRENT_TIMESTAMP
-            WHERE id_listing = :id
-        """),
-        {"id": id_listing}
-    )
-    db.commit()
-
-    return {"message": f"Ogłoszenie {id_listing} zostało anulowane."}
-
-@app.post(
-    "/listings/{id_listing}/restore",
-    tags=["Katalog i ogłoszenia"],
+# 11. GET /users/{id_user}/offers
+@app.get(
+    "/users/{id_user}/offers",
     responses={
-        400: {"description": "Ogłoszenie jest już aktywne, ma status COMPLETED lub nie jest anulowane"},
-        403: {"description": "Brak uprawnień (użytkownik nie jest autorem ogłoszenia)"},
-        404: {"description": "Ogłoszenie nie istnieje"},
+        404: {"description": "Użytkownik nie istnieje lub jest nieaktywny"},
     }
 )
-def restore_listing(
-    id_listing: int,
-    id_user: int = Query(..., gt=0, description="ID autora przywracającego ogłoszenie"),
+def get_user_offers(
+    id_user: int,
+    only_active: bool = Query(default=False, description="Zwróć tylko aktywne oferty (is_active = TRUE)"),
+    include_inactive_user: bool = Query(default=False, description="Czy uwzględnić nieaktywnego użytkownika"),
     db: Session = Depends(get_db)
 ):
     """
-    Przywraca wcześniej anulowane ogłoszenie (`status = 'ACTIVE'`, `is_active = TRUE`).
-    Sprawdza autora ogłoszenia oraz blokuje przywracanie ogłoszeń nieistniejących,
-    zamkniętych (COMPLETED) lub niebędących w stanie CANCELLED.
+    Zwraca listę ofert złożonych przez wskazanego użytkownika wraz z podstawowymi informacjami o ogłoszeniu.
     """
-    listing = db.execute(
-        text("SELECT id_listing, id_user, status, is_active FROM listings WHERE id_listing = :id"),
-        {"id": id_listing}
+    user = db.execute(
+        text("SELECT id_user, is_active FROM users WHERE id_user = :id_user"),
+        {"id_user": id_user}
     ).first()
 
-    if not listing:
+    if not user or (not user.is_active and not include_inactive_user):
         raise HTTPException(
             status_code=404,
-            detail=f"Ogłoszenie o ID {id_listing} nie istnieje."
+            detail=f"Użytkownik o ID {id_user} nie istnieje lub jest nieaktywny."
         )
 
-    if listing.id_user != id_user:
-        raise HTTPException(
-            status_code=403,
-            detail="Tylko autor ogłoszenia może je przywrócić."
-        )
+    sql = """
+        SELECT o.id_offer, o.id_listing, o.message, o.offered_price,
+               o.is_active, o.created_at, o.updated_at,
+               l.type AS listing_type, l.status AS listing_status, l.price AS listing_price,
+               up.nickname AS listing_author_nickname
+        FROM offers o
+        JOIN listings l ON o.id_listing = l.id_listing
+        JOIN user_profiles up ON l.id_user = up.id_user
+        WHERE o.id_buyer = :id_user
+    """
+    params = {"id_user": id_user}
 
-    if listing.status == "COMPLETED":
-        raise HTTPException(
-            status_code=400,
-            detail="Nie można przywrócić ogłoszenia, które ma już status COMPLETED."
-        )
+    if only_active:
+        sql += " AND o.is_active = TRUE"
 
-    if listing.status != "CANCELLED" or listing.is_active:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Można przywrócić tylko ogłoszenie anulowane (obecny status: {listing.status}, is_active: {listing.is_active})."
-        )
+    sql += " ORDER BY o.created_at DESC, o.id_offer DESC"
+    offers = list(db.execute(text(sql), params).mappings().all())
 
-    db.execute(
-        text("""
-            UPDATE listings
-            SET status = 'ACTIVE', is_active = TRUE, updated_at = CURRENT_TIMESTAMP
-            WHERE id_listing = :id
-        """),
-        {"id": id_listing}
-    )
-    db.commit()
+    return {
+        "id_user": id_user,
+        "count": len(offers),
+        "offers": offers
+    }
 
-    return {"message": f"Ogłoszenie {id_listing} zostało przywrócone (ACTIVE)."}
 
+# 12. POST /listings/{id_listing}/offers/{id_offer}/reject
 @app.post(
     "/listings/{id_listing}/offers/{id_offer}/reject",
-    tags=["Oferty i użytkownicy"],
     responses={
         400: {"description": "Oferta jest już nieaktywna lub ogłoszenie nie ma statusu ACTIVE"},
         403: {"description": "Brak uprawnień (użytkownik nie jest autorem ogłoszenia)"},
@@ -757,194 +715,238 @@ def reject_offer(
         "listing_status": listing.status
     }
 
-@app.patch(
-    "/users/{id_user}/profile",
-    tags=["Oferty i użytkownicy"],
+
+# 13. POST /listings/{id_listing}/accept/{id_offer}
+@app.post(
+    "/listings/{id_listing}/accept/{id_offer}",
     responses={
-        400: {"description": "Brak pól do aktualizacji lub zajęty nickname"},
-        404: {"description": "Aktywny użytkownik lub profil nie istnieje"},
+        400: {"description": "Ogłoszenie nie jest ACTIVE, oferta nie jest aktywna lub błąd procedury SQL"},
+        403: {"description": "Brak uprawnień (użytkownik nie jest autorem ogłoszenia)"},
+        404: {"description": "Ogłoszenie lub oferta nie istnieje albo oferta nie należy do ogłoszenia"},
     }
 )
-def update_user_profile(
-    id_user: int,
-    payload: UserProfileUpdate,
+def accept_offer(
+    id_listing: int,
+    id_offer: int,
+    id_user: int = Query(..., gt=0, description="ID autora ogłoszenia akceptującego ofertę"),
     db: Session = Depends(get_db)
 ):
     """
-    Aktualizuje wybrane pola profilu użytkownika (`nickname`, `discord_handle`, `city`, `bio`).
-    Sprawdza aktywność użytkownika, unikalność pseudonimu oraz długości pól.
+    **Transakcja 3:** Waliduje ogłoszenie, autora i ofertę, a następnie wywołuje
+    procedurę składowaną `accept_offer_and_close_listing`, która zamyka ogłoszenie
+    (`COMPLETED`), zatwierdza wybraną ofertę i dezaktywuje pozostałe.
     """
-    user = db.execute(
-        text("SELECT id_user, is_active FROM users WHERE id_user = :id_user"),
-        {"id_user": id_user}
+    listing = db.execute(
+        text("SELECT id_listing, id_user, status, is_active FROM listings WHERE id_listing = :id"),
+        {"id": id_listing}
     ).first()
 
-    if not user or not user.is_active:
+    if not listing or not listing.is_active:
         raise HTTPException(
             status_code=404,
-            detail=f"Aktywny użytkownik o ID {id_user} nie istnieje."
+            detail=f"Aktywne ogłoszenie o ID {id_listing} nie istnieje."
         )
 
-    profile = db.execute(
-        text("SELECT id_user FROM user_profiles WHERE id_user = :id_user"),
-        {"id_user": id_user}
-    ).first()
-
-    if not profile:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Profil dla użytkownika o ID {id_user} nie istnieje."
-        )
-
-    updates = []
-    params = {"id_user": id_user}
-
-    if payload.nickname is not None:
-        cleaned_nickname = payload.nickname.strip()
-        if not cleaned_nickname:
-            raise HTTPException(status_code=400, detail="Pseudonim (nickname) nie może być pusty.")
-        updates.append("nickname = :nickname")
-        params["nickname"] = cleaned_nickname
-
-    if payload.discord_handle is not None:
-        cleaned_discord = payload.discord_handle.strip()
-        updates.append("discord_handle = :discord_handle")
-        params["discord_handle"] = cleaned_discord or None
-
-    if payload.city is not None:
-        cleaned_city = payload.city.strip()
-        updates.append("city = :city")
-        params["city"] = cleaned_city or None
-
-    if payload.bio is not None:
-        updates.append("bio = :bio")
-        params["bio"] = payload.bio
-
-    if not updates:
-        raise HTTPException(
-            status_code=400,
-            detail="Podaj co najmniej jedno pole do aktualizacji."
-        )
-
-    updates.append("updated_at = CURRENT_TIMESTAMP")
-
-    try:
-        sql = f"""
-            UPDATE user_profiles
-            SET {", ".join(updates)}
-            WHERE id_user = :id_user
-            RETURNING id_user, nickname, discord_handle, city, bio, updated_at
-        """
-        updated_row = db.execute(text(sql), params).mappings().first()
-        db.commit()
-        return {
-            "message": "Profil użytkownika został zaktualizowany.",
-            "profile": dict(updated_row)
-        }
-    except IntegrityError:
-        db.rollback()
-        raise HTTPException(
-            status_code=400,
-            detail="Podany pseudonim (nickname) jest już zajęty przez innego użytkownika."
-        )
-
-@app.post(
-    "/users/login",
-    tags=["Oferty i użytkownicy"],
-    responses={
-        401: {"description": "Nieprawidłowy adres e-mail lub hasło"},
-        403: {"description": "Konto użytkownika jest nieaktywne"},
-    }
-)
-def login_user(payload: UserLogin, db: Session = Depends(get_db)):
-    """
-    Weryfikuje dane logowania użytkownika (`email` + hasło) i zwraca podstawowe dane konta oraz profilu (bez hasła).
-    """
-    normalized_email = payload.email.strip().lower()
-    password_hash = hashlib.sha256(payload.password.encode()).hexdigest()
-
-    user = db.execute(
-        text("""
-            SELECT u.id_user, u.email, u.password_hash, u.is_active,
-                   up.nickname, up.discord_handle, up.city, up.bio
-            FROM users u
-            LEFT JOIN user_profiles up ON u.id_user = up.id_user
-            WHERE LOWER(u.email) = :email
-        """),
-        {"email": normalized_email}
-    ).mappings().first()
-
-    if not user or user["password_hash"] != password_hash:
-        raise HTTPException(
-            status_code=401,
-            detail="Nieprawidłowy adres e-mail lub hasło."
-        )
-
-    if not user["is_active"]:
+    if listing.id_user != id_user:
         raise HTTPException(
             status_code=403,
-            detail="Konto użytkownika jest nieaktywne."
+            detail="Tylko autor ogłoszenia może zaakceptować ofertę."
         )
 
-    return {
-        "message": "Zalogowano pomyślnie.",
-        "user": {
-            "id_user": user["id_user"],
-            "email": user["email"],
-            "nickname": user["nickname"],
-            "discord_handle": user["discord_handle"],
-            "city": user["city"],
-            "bio": user["bio"],
-        }
-    }
+    if listing.status != "ACTIVE":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Nie można zaakceptować oferty — ogłoszenie ma status {listing.status}."
+        )
 
-@app.get(
-    "/users/{id_user}/offers",
-    tags=["Oferty i użytkownicy"],
-    responses={
-        404: {"description": "Użytkownik nie istnieje lub jest nieaktywny"},
-    }
-)
-def get_user_offers(
-    id_user: int,
-    only_active: bool = Query(default=False, description="Zwróć tylko aktywne oferty (is_active = TRUE)"),
-    include_inactive_user: bool = Query(default=False, description="Czy uwzględnić nieaktywnego użytkownika"),
+    offer = db.execute(
+        text("SELECT id_offer, id_listing, is_active FROM offers WHERE id_offer = :id_offer"),
+        {"id_offer": id_offer}
+    ).first()
+
+    if not offer or offer.id_listing != id_listing:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Oferta o ID {id_offer} nie istnieje w ogłoszeniu {id_listing}."
+        )
+
+    if not offer.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Oferta o ID {id_offer} jest już nieaktywna."
+        )
+
+    try:
+        db.execute(
+            text("CALL accept_offer_and_close_listing(:p_id_listing, :p_id_offer)"),
+            {"p_id_listing": id_listing, "p_id_offer": id_offer}
+        )
+        db.commit()
+        return {
+            "message": f"Oferta {id_offer} została zaakceptowana, a ogłoszenie {id_listing} zamknięte (COMPLETED)."
+        }
+    except DBAPIError as e:
+        db.rollback()
+        error_msg = str(e.orig).split("\n")[0] if e.orig else str(e)
+        raise HTTPException(status_code=400, detail=error_msg)
+
+
+# 14. DELETE /listings/{id_listing}
+@app.delete("/listings/{id_listing}")
+def cancel_listing(
+    id_listing: int,
+    id_user: int = Query(..., gt=0, description="ID użytkownika próbującego anulować ogłoszenie"),
     db: Session = Depends(get_db)
 ):
     """
-    Zwraca listę ofert złożonych przez wskazanego użytkownika wraz z podstawowymi informacjami o ogłoszeniu.
+    Miękko usuwa / anuluje ogłoszenie (`status = 'CANCELLED'`, `is_active = FALSE`).
+    Sprawdza autora ogłoszenia oraz blokuje anulowanie nieistniejących,
+    już nieaktywnych, anulowanych lub zamkniętych (COMPLETED) ogłoszeń.
     """
-    user = db.execute(
-        text("SELECT id_user, is_active FROM users WHERE id_user = :id_user"),
-        {"id_user": id_user}
+    listing = db.execute(
+        text("SELECT id_listing, id_user, status, is_active FROM listings WHERE id_listing = :id"),
+        {"id": id_listing}
     ).first()
 
-    if not user or (not user.is_active and not include_inactive_user):
+    if not listing:
         raise HTTPException(
             status_code=404,
-            detail=f"Użytkownik o ID {id_user} nie istnieje lub jest nieaktywny."
+            detail=f"Ogłoszenie o ID {id_listing} nie istnieje."
         )
 
-    sql = """
-        SELECT o.id_offer, o.id_listing, o.message, o.offered_price,
-               o.is_active, o.created_at, o.updated_at,
-               l.type AS listing_type, l.status AS listing_status, l.price AS listing_price,
-               up.nickname AS listing_author_nickname
-        FROM offers o
-        JOIN listings l ON o.id_listing = l.id_listing
-        JOIN user_profiles up ON l.id_user = up.id_user
-        WHERE o.id_buyer = :id_user
-    """
-    params = {"id_user": id_user}
+    if listing.id_user != id_user:
+        raise HTTPException(
+            status_code=403,
+            detail="Tylko autor ogłoszenia może je anulować."
+        )
 
-    if only_active:
-        sql += " AND o.is_active = TRUE"
+    if not listing.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Ogłoszenie o ID {id_listing} jest już nieaktywne."
+        )
 
-    sql += " ORDER BY o.created_at DESC, o.id_offer DESC"
-    offers = list(db.execute(text(sql), params).mappings().all())
+    if listing.status == "COMPLETED":
+        raise HTTPException(
+            status_code=400,
+            detail="Nie można anulować ogłoszenia, które ma już status COMPLETED."
+        )
 
-    return {
-        "id_user": id_user,
-        "count": len(offers),
-        "offers": offers
+    if listing.status == "CANCELLED":
+        raise HTTPException(
+            status_code=400,
+            detail="Ogłoszenie jest już anulowane (CANCELLED)."
+        )
+
+    db.execute(
+        text("""
+            UPDATE listings
+            SET status = 'CANCELLED', is_active = FALSE, updated_at = CURRENT_TIMESTAMP
+            WHERE id_listing = :id
+        """),
+        {"id": id_listing}
+    )
+    db.commit()
+
+    return {"message": f"Ogłoszenie {id_listing} zostało anulowane."}
+
+
+# 15. POST /listings/{id_listing}/restore
+@app.post(
+    "/listings/{id_listing}/restore",
+    responses={
+        400: {"description": "Ogłoszenie jest już aktywne, ma status COMPLETED lub nie jest anulowane"},
+        403: {"description": "Brak uprawnień (użytkownik nie jest autorem ogłoszenia)"},
+        404: {"description": "Ogłoszenie nie istnieje"},
     }
+)
+def restore_listing(
+    id_listing: int,
+    id_user: int = Query(..., gt=0, description="ID autora przywracającego ogłoszenie"),
+    db: Session = Depends(get_db)
+):
+    """
+    Przywraca wcześniej anulowane ogłoszenie (`status = 'ACTIVE'`, `is_active = TRUE`).
+    Sprawdza autora ogłoszenia oraz blokuje przywracanie ogłoszeń nieistniejących,
+    zamkniętych (COMPLETED) lub niebędących w stanie CANCELLED.
+    """
+    listing = db.execute(
+        text("SELECT id_listing, id_user, status, is_active FROM listings WHERE id_listing = :id"),
+        {"id": id_listing}
+    ).first()
+
+    if not listing:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Ogłoszenie o ID {id_listing} nie istnieje."
+        )
+
+    if listing.id_user != id_user:
+        raise HTTPException(
+            status_code=403,
+            detail="Tylko autor ogłoszenia może je przywrócić."
+        )
+
+    if listing.status == "COMPLETED":
+        raise HTTPException(
+            status_code=400,
+            detail="Nie można przywrócić ogłoszenia, które ma już status COMPLETED."
+        )
+
+    if listing.status != "CANCELLED" or listing.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Można przywrócić tylko ogłoszenie anulowane (obecny status: {listing.status}, is_active: {listing.is_active})."
+        )
+
+    db.execute(
+        text("""
+            UPDATE listings
+            SET status = 'ACTIVE', is_active = TRUE, updated_at = CURRENT_TIMESTAMP
+            WHERE id_listing = :id
+        """),
+        {"id": id_listing}
+    )
+    db.commit()
+
+    return {"message": f"Ogłoszenie {id_listing} zostało przywrócone (ACTIVE)."}
+
+
+# 16. GET /market/stats
+@app.get("/market/stats")
+def get_market_stats(
+    set_name: str = Query(default="Scarlet & Violet—151", description="Nazwa zestawu kart (np. 'Scarlet & Violet—151')"),
+    min_listings: int = Query(default=2, ge=1, description="Minimalna liczba aktywnych ogłoszeń (klauzula HAVING)"),
+    db: Session = Depends(get_db)
+):
+    """
+    **Transakcja 2:** Generuje podsumowanie cenowe (MIN, MAX, AVG) dla aktywnych ogłoszeń WTS
+    z wybranego zestawu, wykorzystując `JOIN`, `GROUP BY` oraz `HAVING COUNT(l.id_listing) >= min_listings`.
+    """
+    query = text("""
+        SELECT 
+            c.card_name,
+            cs.set_name,
+            cond.code AS condition_code,
+            COUNT(l.id_listing) AS total_active_listings,
+            MIN(l.price) AS min_price,
+            MAX(l.price) AS max_price,
+            ROUND(AVG(l.price), 2) AS avg_price
+        FROM listings l
+        JOIN listing_offered_cards loc ON l.id_listing = loc.id_listing
+        JOIN cards c ON loc.id_card = c.id_card
+        JOIN card_sets cs ON c.id_set = cs.id_set
+        JOIN conditions cond ON loc.id_condition = cond.id_condition
+        WHERE l.status = 'ACTIVE' 
+          AND l.is_active = TRUE 
+          AND l.type = 'WTS'
+          AND cs.set_name = :set_name
+        GROUP BY 
+            c.card_name, 
+            cs.set_name, 
+            cond.code
+        HAVING COUNT(l.id_listing) >= :min_listings
+        ORDER BY avg_price DESC
+    """)
+    result = db.execute(query, {"set_name": set_name, "min_listings": min_listings}).mappings().all()
+    return list(result)
