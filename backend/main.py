@@ -190,7 +190,7 @@ def accept_offer(id_listing: int, id_offer: int, db: Session = Depends(get_db)):
 
 
 # =====================================================================
-# POZOSTAŁE ENDPOINTY UŻYTKOWE (Katalog, Ogłoszenia, Oferty, Rejestracja)
+# POZOSTAŁE ENDPOINTY UŻYTKOWE 
 # =====================================================================
 @app.get("/cards", tags=["Katalog i ogłoszenia"])
 def get_cards(db: Session = Depends(get_db)):
@@ -363,19 +363,140 @@ def register_user(payload: UserCreate, db: Session = Depends(get_db)):
         db.rollback()
         raise HTTPException(status_code=400, detail="Podany adres e-mail lub pseudonim (nickname) jest już zajęty.")
 
+@app.get("/users", tags=["Oferty i użytkownicy"])
+def get_users(
+    include_inactive: bool = Query(default=False, description="Czy uwzględnić nieaktywnych użytkowników"),
+    db: Session = Depends(get_db)
+):
+    """Pobiera listę użytkowników wraz z danymi ich profili (bez hasła)."""
+    sql = """
+        SELECT u.id_user, u.email, u.is_active, u.created_at,
+               up.nickname, up.discord_handle, up.city, up.bio
+        FROM users u
+        LEFT JOIN user_profiles up ON u.id_user = up.id_user
+    """
+    params = {}
+    if not include_inactive:
+        sql += " WHERE u.is_active = TRUE"
+
+    sql += " ORDER BY u.id_user"
+    return list(db.execute(text(sql), params).mappings().all())
+
 
 @app.delete("/listings/{id_listing}", tags=["Katalog i ogłoszenia"])
-def cancel_listing(id_listing: int, db: Session = Depends(get_db)):
-    """Miękko usuwa / anuluje ogłoszenie (`status = 'CANCELLED'`, `is_active = FALSE`)."""
-    result = db.execute(
+def cancel_listing(
+    id_listing: int,
+    id_user: int = Query(..., gt=0, description="ID użytkownika próbującego anulować ogłoszenie"),
+    db: Session = Depends(get_db)
+):
+    """
+    Miękko usuwa / anuluje ogłoszenie (`status = 'CANCELLED'`, `is_active = FALSE`).
+    Sprawdza autora ogłoszenia oraz blokuje anulowanie nieistniejących,
+    już nieaktywnych, anulowanych lub zamkniętych (COMPLETED) ogłoszeń.
+    """
+    listing = db.execute(
+        text("SELECT id_listing, id_user, status, is_active FROM listings WHERE id_listing = :id"),
+        {"id": id_listing}
+    ).first()
+
+    if not listing:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Ogłoszenie o ID {id_listing} nie istnieje."
+        )
+
+    if listing.id_user != id_user:
+        raise HTTPException(
+            status_code=403,
+            detail="Tylko autor ogłoszenia może je anulować."
+        )
+
+    if not listing.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Ogłoszenie o ID {id_listing} jest już nieaktywne."
+        )
+
+    if listing.status == "COMPLETED":
+        raise HTTPException(
+            status_code=400,
+            detail="Nie można anulować ogłoszenia, które ma już status COMPLETED."
+        )
+
+    if listing.status == "CANCELLED":
+        raise HTTPException(
+            status_code=400,
+            detail="Ogłoszenie jest już anulowane (CANCELLED)."
+        )
+
+    db.execute(
         text("""
             UPDATE listings
             SET status = 'CANCELLED', is_active = FALSE, updated_at = CURRENT_TIMESTAMP
-            WHERE id_listing = :id AND is_active = TRUE
+            WHERE id_listing = :id
         """),
         {"id": id_listing}
     )
     db.commit()
-    if result.rowcount == 0:
-        raise HTTPException(status_code=404, detail="Ogłoszenie nie istnieje lub zostało już usunięte.")
+
     return {"message": f"Ogłoszenie {id_listing} zostało anulowane."}
+
+@app.post(
+    "/listings/{id_listing}/restore",
+    tags=["Katalog i ogłoszenia"],
+    responses={
+        400: {"description": "Ogłoszenie jest już aktywne, ma status COMPLETED lub nie jest anulowane"},
+        403: {"description": "Brak uprawnień (użytkownik nie jest autorem ogłoszenia)"},
+        404: {"description": "Ogłoszenie nie istnieje"},
+    }
+)
+def restore_listing(
+    id_listing: int,
+    id_user: int = Query(..., gt=0, description="ID autora przywracającego ogłoszenie"),
+    db: Session = Depends(get_db)
+):
+    """
+    Przywraca wcześniej anulowane ogłoszenie (`status = 'ACTIVE'`, `is_active = TRUE`).
+    Sprawdza autora ogłoszenia oraz blokuje przywracanie ogłoszeń nieistniejących,
+    zamkniętych (COMPLETED) lub niebędących w stanie CANCELLED.
+    """
+    listing = db.execute(
+        text("SELECT id_listing, id_user, status, is_active FROM listings WHERE id_listing = :id"),
+        {"id": id_listing}
+    ).first()
+
+    if not listing:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Ogłoszenie o ID {id_listing} nie istnieje."
+        )
+
+    if listing.id_user != id_user:
+        raise HTTPException(
+            status_code=403,
+            detail="Tylko autor ogłoszenia może je przywrócić."
+        )
+
+    if listing.status == "COMPLETED":
+        raise HTTPException(
+            status_code=400,
+            detail="Nie można przywrócić ogłoszenia, które ma już status COMPLETED."
+        )
+
+    if listing.status != "CANCELLED" or listing.is_active:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Można przywrócić tylko ogłoszenie anulowane (obecny status: {listing.status}, is_active: {listing.is_active})."
+        )
+
+    db.execute(
+        text("""
+            UPDATE listings
+            SET status = 'ACTIVE', is_active = TRUE, updated_at = CURRENT_TIMESTAMP
+            WHERE id_listing = :id
+        """),
+        {"id": id_listing}
+    )
+    db.commit()
+
+    return {"message": f"Ogłoszenie {id_listing} zostało przywrócone (ACTIVE)."}
