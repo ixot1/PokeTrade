@@ -2,6 +2,11 @@ from pydantic import BaseModel, Field, model_validator
 from typing import Optional, List, Literal
 from decimal import Decimal
 
+class UserProfileUpdate(BaseModel):
+    nickname: Optional[str] = Field(default=None, min_length=1, max_length=50)
+    discord_handle: Optional[str] = Field(default=None, max_length=50)
+    city: Optional[str] = Field(default=None, max_length=100)
+    bio: Optional[str] = Field(default=None)
 
 class OfferedCardInput(BaseModel):
     id_card: int = Field(..., gt=0, description="ID karty z katalogu")
